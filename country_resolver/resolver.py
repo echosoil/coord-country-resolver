@@ -4,6 +4,9 @@ from pathlib import Path
 import pycountry
 import shapefile
 from shapely.geometry import Point
+from shapely.affinity import scale
+from shapely.ops import nearest_points
+from pyproj import Geod
 from shapely.geometry import shape as shp_shape
 
 try:
@@ -112,6 +115,8 @@ class CountryResolver:
             else:
                 raise ValueError(f"Unsupported boundary file format: {path}")
 
+        if not all_shapes:
+            raise ValueError("No usable country polygons loaded")
         self._country_shapes = all_shapes
 
     def _load_shp(self, shp_path: Path) -> list[dict]:
@@ -211,6 +216,7 @@ class CountryResolver:
                 country_code="",
                 country_source="",
                 country_lookup_note="invalid_or_missing_coordinates",
+                boundary_status="invalid_coordinates",
             )
 
         if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
@@ -220,6 +226,7 @@ class CountryResolver:
                 country_code="",
                 country_source="",
                 country_lookup_note="coordinates_out_of_range",
+                boundary_status="invalid_coordinates",
             )
 
         if not self._country_shapes:
@@ -238,107 +245,128 @@ class CountryResolver:
                 country_lookup_note="",
                 distance_deg=0.0,
                 matched_country_name=name,
+                boundary_status="inside_polygon",
+                distance_to_country_m=0.0,
+                nearest_polygon_country_code=iso2,
             )
 
         nearest = self._resolve_nearest(point, lat_f, lon_f)
-        if nearest is not None:
-            iso2, name, distance_deg, dataset = nearest
+        if nearest is None:
             return CountryResolution(
-                lat=lat_f,
-                lon=lon_f,
+                lat=lat_f, lon=lon_f, country_code="", country_source="",
+                country_lookup_note="no_eligible_country_polygons",
+                boundary_status="lookup_failed",
+            )
+
+        iso2, name, distance_deg, dataset, distance_m = nearest
+        if distance_m <= self.settings.tolerance_m:
+            return CountryResolution(
+                lat=lat_f, lon=lon_f,
                 country_code=iso2,
                 country_source=f"{dataset}_nearest",
                 country_lookup_note="nearest_polygon_within_tolerance",
                 distance_deg=distance_deg,
                 matched_country_name=name,
+                boundary_status="within_tolerance",
+                distance_to_country_m=distance_m,
+                nearest_polygon_country_code=iso2,
             )
 
+        # A nearest settlement is only a country suggestion, never a QA pass.
         reverse = self._resolve_reverse_geocoder(lat_f, lon_f)
-        if reverse:
-            return CountryResolution(
-                lat=lat_f,
-                lon=lon_f,
-                country_code=reverse,
-                country_source="reverse_geocoder",
-                country_lookup_note="boundary_lookup_failed_reverse_geocoder_used",
-            )
-
         return CountryResolution(
-            lat=lat_f,
-            lon=lon_f,
-            country_code="",
-            country_source="",
-            country_lookup_note="country_lookup_failed",
+            lat=lat_f, lon=lon_f,
+            country_code=reverse,
+            country_source="reverse_geocoder" if reverse else "",
+            country_lookup_note=(
+                "boundary_lookup_failed_reverse_geocoder_used" if reverse
+                else "country_lookup_failed"
+            ),
+            boundary_status="outside_tolerance",
+            distance_to_country_m=distance_m,
+            nearest_polygon_country_code=iso2,
         )
 
     def _resolve_exact(self, point: Point) -> tuple[str, str, str] | None:
+        failure = None
         for item in self._country_shapes:
             iso2 = item["iso2"]
             if not iso2:
                 continue
-
             try:
                 if item["geom"].covers(point):
                     return iso2, item["name"], item.get("dataset", "boundary")
-            except Exception:
-                continue
-
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            raise RuntimeError("Country polygon containment lookup failed") from failure
         return None
 
+    @staticmethod
+    def _bbox_lower_bound_m(lat, lon_gap, miny, maxy):
+        """Conservative spherical lower bound for distance to a WGS84 bbox.
+
+        The smallest WGS84 radius of curvature exceeds 6330 km. The
+        bound avoids projecting/distance-checking faraway country shapes.
+        """
+        phi = math.radians(lat)
+        lo, hi = math.radians(miny), math.radians(maxy)
+        a = math.sin(phi)
+        b = math.cos(phi) * math.cos(math.radians(lon_gap))
+        dots = [a * math.sin(y) + b * math.cos(y) for y in (lo, hi)]
+        optimum = math.atan2(a, b)
+        if lo <= optimum <= hi:
+            dots.append(math.hypot(a, b))
+        angle = math.acos(max(-1.0, min(1.0, max(dots))))
+        return max(0.0, 6330000 * angle - 1.0)
+
     def _resolve_nearest(
-        self,
-        point: Point,
-        lat: float,
-        lon: float,
-    ) -> tuple[str, str, float, str] | None:
-        tolerance = self.settings.country_lookup_tolerance_deg
-        blacklist = self.settings.country_nearest_blacklist
+        self, point: Point, lat: float, lon: float
+    ) -> tuple[str, str, float, str, float] | None:
+        """Estimate closest polygon point in a local metric approximation.
 
+        Scale longitude by cos(latitude) before finding the nearest point,
+        then measure the WGS84 geodesic distance to that point. This is a
+        local approximation (especially for distant/polar candidates), not
+        an exact global geodesic minimization over polygon segments.
+        Evaluate wrapped longitudes for antimeridian-adjacent samples.
+        """
+        factor = max(abs(math.cos(math.radians(lat))), 1e-8)
+        geod = Geod(ellps="WGS84")
+        best = None
         candidates = []
-
+        wrapped_x = (lon, lon - 360, lon + 360)
         for item in self._country_shapes:
             iso2 = str(item["iso2"] or "").strip().upper()
-            if not iso2:
+            if not iso2 or iso2 in self.settings.country_nearest_blacklist:
                 continue
-
-            if iso2 in blacklist:
-                continue
-
             geom = item["geom"]
-
-            try:
-                minx, miny, maxx, maxy = geom.bounds
-
-                if lon < minx - tolerance:
-                    continue
-                if lon > maxx + tolerance:
-                    continue
-                if lat < miny - tolerance:
-                    continue
-                if lat > maxy + tolerance:
-                    continue
-
-                distance_deg = geom.distance(point)
-
-                if distance_deg <= tolerance:
-                    candidates.append(
-                        (
-                            distance_deg,
-                            iso2,
-                            item["name"],
-                            item.get("dataset", "boundary"),
-                        )
-                    )
-            except Exception:
+            if geom.is_empty:
                 continue
-
-        if not candidates:
-            return None
-
-        candidates.sort(key=lambda x: x[0])
-        distance_deg, iso2, name, dataset = candidates[0]
-
-        return iso2, name, distance_deg, dataset
+            minx, miny, maxx, maxy = geom.bounds
+            lon_gap = min(max(minx - x, x - maxx, 0.0) for x in wrapped_x)
+            bound = self._bbox_lower_bound_m(lat, lon_gap, miny, maxy)
+            candidates.append((bound, item))
+        candidates.sort(key=lambda c: c[0])
+        for bound, item in candidates:
+            if best is not None and bound > best[4]:
+                break
+            geom = item["geom"]
+            try:
+                scaled = scale(geom, xfact=factor, yfact=1, origin=(0, 0))
+                for x in wrapped_x:
+                    _, near = nearest_points(Point(x * factor, lat), scaled)
+                    nx = near.x / factor
+                    _, _, metres = geod.inv(lon, lat, (nx + 180) % 360 - 180, near.y)
+                    if not math.isfinite(metres):
+                        raise ValueError("Non-finite polygon distance")
+                    if best is None or metres < best[4]:
+                        deg = geom.distance(Point(x, lat))
+                        best = (item["iso2"], item["name"], deg,
+                                item.get("dataset", "boundary"), metres)
+            except Exception as exc:
+                raise RuntimeError("Country polygon distance lookup failed") from exc
+        return best
 
     def _resolve_reverse_geocoder(self, lat: float, lon: float) -> str:
         if rg is None:

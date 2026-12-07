@@ -1,4 +1,5 @@
 import os
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,6 +9,16 @@ class ResolverSettings:
     country_boundary_files: tuple[Path, ...]
     country_lookup_tolerance_deg: float = 0.10
     country_nearest_blacklist: frozenset[str] = frozenset()
+    country_lookup_tolerance_m: float | None = None
+
+    @property
+    def tolerance_m(self) -> float:
+        value = self.country_lookup_tolerance_m
+        if value is None:
+            value = self.country_lookup_tolerance_deg * 100000
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("Country lookup tolerance must be finite and non-negative")
+        return value
 
 
 def _split_paths(value: str) -> tuple[Path, ...]:
@@ -37,4 +48,6 @@ def load_settings() -> ResolverSettings:
         country_boundary_files=boundary_files,
         country_lookup_tolerance_deg=float(os.getenv("COUNTRY_LOOKUP_TOLERANCE_DEG", "0.10")),
         country_nearest_blacklist=blacklist,
+        country_lookup_tolerance_m=(float(os.environ['COUNTRY_LOOKUP_TOLERANCE_M'])
+                                    if os.getenv('COUNTRY_LOOKUP_TOLERANCE_M') else None),
     )

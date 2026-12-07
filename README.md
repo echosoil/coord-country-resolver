@@ -636,3 +636,26 @@ echosoil
 echorepo
 horizon-europe
 ```
+
+
+## Metric boundary validation
+
+`COUNTRY_LOOKUP_TOLERANCE_M` (Compose default 10000 metres) is the
+maximum accepted distance from the nearest eligible country polygon.
+The old DEG setting is retained as a fallback (converted using 100000 m/degree,
+so the old default 0.10 gives 10000 m); it is not an exact equivalent.
+The distance is estimated by locally scaling longitude by cos(latitude),
+selecting a nearest polygon point, and measuring WGS84 geodesic distance to it.
+This is approximate for distant points and extreme latitudes.
+
+Existing response fields remain available. New fields in both endpoints:
+- `boundary_status`: inside_polygon, within_tolerance, outside_tolerance,
+  invalid_coordinates, or lookup_failed.
+- `distance_to_country_m`: distance to the nearest eligible polygon, 0 for
+  containment, null if not computed.
+- `nearest_polygon_country_code`: country of that polygon. It can differ
+  from the reverse-geocoded settlement country.
+
+The reverse geocoder is only a suggestion when outside tolerance. Consumers
+must check boundary_status, even when country_code matches the expected country.
+The health endpoint now loads and checks boundary data. No coordinate is moved.

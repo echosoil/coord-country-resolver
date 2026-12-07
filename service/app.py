@@ -44,7 +44,13 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    try:
+        if not resolver._country_shapes:
+            resolver.load()
+        return {"status": "ok", "boundary_polygons": len(resolver._country_shapes),
+                "tolerance_m": resolver.settings.tolerance_m}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Boundary data unavailable") from exc
 
 
 @app.get("/resolve")
