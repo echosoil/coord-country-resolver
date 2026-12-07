@@ -288,18 +288,37 @@ class CountryResolver:
         )
 
     def _resolve_exact(self, point: Point) -> tuple[str, str, str] | None:
+        failure = None
         for item in self._country_shapes:
             iso2 = item["iso2"]
             if not iso2:
                 continue
-
             try:
                 if item["geom"].covers(point):
                     return iso2, item["name"], item.get("dataset", "boundary")
             except Exception as exc:
-                raise RuntimeError("Country polygon containment lookup failed") from exc
-
+                failure = exc
+        if failure is not None:
+            raise RuntimeError("Country polygon containment lookup failed") from failure
         return None
+
+    @staticmethod
+    def _bbox_lower_bound_m(lat, lon_gap, miny, maxy):
+        """Conservative spherical lower bound for distance to a WGS84 bbox.
+
+        The smallest WGS84 radius of curvature exceeds 6330 km. The
+        bound avoids projecting/distance-checking faraway country shapes.
+        """
+        phi = math.radians(lat)
+        lo, hi = math.radians(miny), math.radians(maxy)
+        a = math.sin(phi)
+        b = math.cos(phi) * math.cos(math.radians(lon_gap))
+        dots = [a * math.sin(y) + b * math.cos(y) for y in (lo, hi)]
+        optimum = math.atan2(a, b)
+        if lo <= optimum <= hi:
+            dots.append(math.hypot(a, b))
+        angle = math.acos(max(-1.0, min(1.0, max(dots))))
+        return max(0.0, 6330000 * angle - 1.0)
 
     def _resolve_nearest(
         self, point: Point, lat: float, lon: float
@@ -316,6 +335,7 @@ class CountryResolver:
         geod = Geod(ellps="WGS84")
         best = None
         candidates = []
+        wrapped_x = (lon, lon - 360, lon + 360)
         for item in self._country_shapes:
             iso2 = str(item["iso2"] or "").strip().upper()
             if not iso2 or iso2 in self.settings.country_nearest_blacklist:
@@ -324,31 +344,28 @@ class CountryResolver:
             if geom.is_empty:
                 continue
             minx, miny, maxx, maxy = geom.bounds
-            lat_gap = max(miny - lat, lat - maxy, 0.0)
-            for x in (lon, lon - 360, lon + 360):
-                lon_gap = max(minx - x, x - maxx, 0.0)
-                candidates.append((
-                    math.hypot(lat_gap, lon_gap * factor), lat_gap, x, item
-                ))
+            lon_gap = min(max(minx - x, x - maxx, 0.0) for x in wrapped_x)
+            bound = self._bbox_lower_bound_m(lat, lon_gap, miny, maxy)
+            candidates.append((bound, item))
         candidates.sort(key=lambda c: c[0])
-        for _, lat_gap, x, item in candidates:
-            # Latitude separation gives a conservative lower bound in metres.
-            if best is not None and lat_gap * 110000 > best[4]:
-                continue
+        for bound, item in candidates:
+            if best is not None and bound > best[4]:
+                break
             geom = item["geom"]
             try:
                 scaled = scale(geom, xfact=factor, yfact=1, origin=(0, 0))
-                _, near = nearest_points(Point(x * factor, lat), scaled)
-                nx = near.x / factor
-                _, _, metres = geod.inv(lon, lat, (nx + 180) % 360 - 180, near.y)
-                if not math.isfinite(metres):
-                    raise ValueError("Non-finite polygon distance")
-                deg = geom.distance(Point(x, lat))
+                for x in wrapped_x:
+                    _, near = nearest_points(Point(x * factor, lat), scaled)
+                    nx = near.x / factor
+                    _, _, metres = geod.inv(lon, lat, (nx + 180) % 360 - 180, near.y)
+                    if not math.isfinite(metres):
+                        raise ValueError("Non-finite polygon distance")
+                    if best is None or metres < best[4]:
+                        deg = geom.distance(Point(x, lat))
+                        best = (item["iso2"], item["name"], deg,
+                                item.get("dataset", "boundary"), metres)
             except Exception as exc:
                 raise RuntimeError("Country polygon distance lookup failed") from exc
-            if best is None or metres < best[4]:
-                best = (item["iso2"], item["name"], deg,
-                        item.get("dataset", "boundary"), metres)
         return best
 
     def _resolve_reverse_geocoder(self, lat: float, lon: float) -> str:
