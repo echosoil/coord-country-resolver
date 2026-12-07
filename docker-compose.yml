@@ -9,6 +9,7 @@ services:
       - "8010:8010"
     environment:
       COUNTRY_BOUNDARY_FILES: /data/geoboundaries/geoBoundariesCGAZ_ADM0.gpkg,/data/ne_50m_admin_0_countries/ne_50m_admin_0_countries.shp
+      COUNTRY_LOOKUP_TOLERANCE_M: ${COUNTRY_LOOKUP_TOLERANCE_M:-10000}
       COUNTRY_LOOKUP_TOLERANCE_DEG: ${COUNTRY_LOOKUP_TOLERANCE_DEG:-0.10}
       COUNTRY_NEAREST_BLACKLIST: ${COUNTRY_NEAREST_BLACKLIST:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
